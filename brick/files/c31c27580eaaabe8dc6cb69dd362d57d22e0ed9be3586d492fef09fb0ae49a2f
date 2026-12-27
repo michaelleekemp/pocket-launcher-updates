@@ -1,0 +1,113 @@
+#!/bin/sh
+# Pocket Launcher: takes the stock "Loading" picture out of the Brick's own start-up, or puts it back.
+# Runs only when asked from the Loading screen item in the Menu, after a two-second hold. Never by itself.
+#   loading.sh status    change nothing: say how this Brick's start-up file stands
+#   loading.sh remove    save a copy of the file to the card (kept per Brick), then take out the one line
+#   loading.sh restore   put the saved copy back, but only if the file is still exactly as "remove" left it
+# The file is /etc/init.d/runtrimui in the Brick's internal memory. The one line is
+#   /usr/sbin/pic2fb /etc/splash.png
+# the same line NextUI's own "Remove Loading" tool deletes. Nothing else in the file is touched, and a file that
+# does not look as expected is left alone.
+# status answers "<state> <saved>" in /tmp/pocket_loading.state:
+#   state 1 the line is there   2 the line is not there   3 the file is not as expected   4 the file cannot be written
+#   saved 1 a copy of this Brick's file is on the card
+# The one-line result of remove / restore goes to /tmp/pocket_loading.msg for the launcher to show.
+F="${POCKET_LOAD_FILE:-/etc/init.d/runtrimui}"
+BASE="${USERDATA_PATH:-/mnt/SDCARD/.userdata/tg5040}/pocket-loading"
+ID="${POCKET_BOOT_ID:-$(sed -n 's/^Serial[^:]*: *//p' /proc/cpuinfo 2>/dev/null | head -n 1 | tr -cd '0-9a-fA-F')}"
+case "$ID" in ''|*[!0]*) ;; *) ID="";; esac          # an all-zero serial tells nothing
+[ -n "$ID" ] || ID="unnamed-device"
+KEEP="$BASE/dev-$ID"
+ORIG="$KEEP/runtrimui.original"
+STATEF="${POCKET_LOAD_STATE:-/tmp/pocket_loading.state}"
+MSG="${POCKET_LOAD_MSG:-/tmp/pocket_loading.msg}"
+TMP="${POCKET_TMP:-/tmp}/pocket_loading.$$"
+LINE='^/usr/sbin/pic2fb /etc/splash\.png[[:space:]]*$'
+
+log() { echo "$(date '+%F %T') $*"; }
+say() { echo "$1" > "$MSG"; log "$1"; }
+fail() { rm -rf "$TMP"; say "$1"; exit 1; }
+sum() { sha256sum < "$1" 2>/dev/null | cut -d ' ' -f 1; }
+drop_line() { grep -v "$LINE" "$1"; }
+
+# Does the file look like the start-up script it should be? Says why not in WHY.
+WHY=""
+looks_right() {
+	[ -f "$F" ] && [ ! -L "$F" ] || { WHY="the start-up file is not there"; return 1; }
+	[ -r "$F" ] || { WHY="the start-up file cannot be read"; return 1; }
+	SZ=$(wc -c < "$F" | tr -d ' ')
+	[ "$SZ" -ge 40 ] && [ "$SZ" -le 20000 ] || { WHY="the start-up file has an unexpected size ($SZ bytes)"; return 1; }
+	[ "$(tr -d '\000' < "$F" | wc -c | tr -d ' ')" = "$SZ" ] || { WHY="the start-up file is not plain text"; return 1; }
+	head -n 1 "$F" | grep -q '^#!/bin/sh' || { WHY="the start-up file does not begin as a script"; return 1; }
+	grep -q 'runtrimui\.sh' "$F" || { WHY="the start-up file does not start TrimUI's launcher as expected"; return 1; }
+	sh -n "$F" 2>/dev/null || { WHY="the start-up file does not read as a valid script"; return 1; }
+	N=$(grep -c "$LINE" "$F"); ANY=$(grep -c 'pic2fb' "$F")
+	[ "$N" -le 1 ] || { WHY="the Loading line is there $N times, not once"; return 1; }
+	[ "$ANY" = "$N" ] || { WHY="the Loading line is written differently from the stock one"; return 1; }
+	return 0
+}
+can_write() { [ -w "$F" ] && [ -w "$(dirname "$F")" ]; }
+
+# put file $1 in place of the start-up file: beside it first, then one rename, then read back
+put() {
+	cp "$1" "$F.pocket-new" 2>/dev/null && chmod 0755 "$F.pocket-new" && sync && mv -f "$F.pocket-new" "$F" && sync && cmp -s "$1" "$F"
+	RC=$?; rm -f "$F.pocket-new" 2>/dev/null; return $RC
+}
+
+case "$1" in
+status)
+	SV=0; [ -f "$ORIG" ] && SV=1
+	if ! looks_right; then ST=3
+	elif [ "$N" = 1 ]; then ST=1; can_write || ST=4
+	else ST=2; fi
+	echo "$ST $SV" > "$STATEF"
+	log "status: $ST $SV (device $ID)${WHY:+: $WHY}"; exit 0
+	;;
+remove)
+	log "remove: asked (device $ID)"
+	looks_right || fail "Not changed: $WHY"
+	if [ "$N" = 0 ]; then say "Already removed. Nothing written"; exit 0; fi
+	can_write || fail "Not changed: the Brick's start-up file cannot be written"
+	mkdir -p "$KEEP" "$TMP" || fail "Not changed: the card is not writable"
+	# 1. the copy on the card, read back before anything else happens. An older, different copy is kept under its date.
+	if [ -f "$ORIG" ] && ! cmp -s "$ORIG" "$F"; then mv "$ORIG" "$ORIG.$(date '+%Y%m%d-%H%M%S')" || fail "Not changed: could not set the older saved copy aside"; log "remove: an older saved copy differed and was set aside"; fi
+	if [ ! -f "$ORIG" ]; then
+		cp "$F" "$ORIG.tmp" && sync && cmp -s "$F" "$ORIG.tmp" && mv "$ORIG.tmp" "$ORIG" || { rm -f "$ORIG.tmp"; fail "Not changed: could not save a copy to the card"; }
+		sync
+	fi
+	cmp -s "$F" "$ORIG" || fail "Not changed: the saved copy does not read back the same"
+	log "remove: copy saved on the card ($(wc -c < "$ORIG" | tr -d ' ') bytes, sha256 $(sum "$ORIG"))"
+	# 2. the new file, made aside and checked: one line fewer, a valid script, and the saved copy without that line
+	drop_line "$F" > "$TMP/new" || fail "Not changed: could not prepare the new file"
+	[ "$(grep -c "" "$TMP/new")" = "$(( $(grep -c "" "$F") - 1 ))" ] && ! grep -q 'pic2fb' "$TMP/new" && sh -n "$TMP/new" 2>/dev/null || fail "Not changed: the prepared file did not check out"
+	log "remove: new file prepared and checked ($(wc -c < "$TMP/new" | tr -d ' ') bytes)"
+	# 3. the write, then the read-back
+	if put "$TMP/new"; then
+		sum "$F" > "$KEEP/removed.sha256"; sync; rm -rf "$TMP"
+		log "remove: written and read back correct (sha256 $(sum "$F"))"
+		say "Done. No Loading picture from the next power-on"; exit 0
+	fi
+	log "remove: the write did not read back correct; putting the saved copy back"
+	if put "$ORIG"; then fail "Write did not verify. The original was put back"; fi
+	fail "Write did not verify, and the original could not be put back. The saved copy is on the card"
+	;;
+restore)
+	log "restore: asked (device $ID)"
+	[ -f "$ORIG" ] || fail "Not changed: no saved copy for this Brick"
+	if [ -f "$F" ] && cmp -s "$ORIG" "$F"; then say "The original is already in place. Nothing written"; exit 0; fi
+	looks_right || fail "Not changed: $WHY"
+	mkdir -p "$TMP" || fail "Not changed: no room to work"
+	# only if the file is still exactly what "remove" left: the saved copy without the one line
+	drop_line "$ORIG" > "$TMP/expect"
+	cmp -s "$TMP/expect" "$F" || fail "Not changed: the start-up file has changed since the copy was saved"
+	can_write || fail "Not changed: the Brick's start-up file cannot be written"
+	cp "$F" "$TMP/before"
+	if put "$ORIG"; then rm -rf "$TMP"; log "restore: written and read back correct (sha256 $(sum "$F"))"; say "Done. The Loading picture shows again from the next power-on"; exit 0; fi
+	log "restore: the write did not read back correct; putting back what was there"
+	put "$TMP/before" && fail "Write did not verify. Left as it was"
+	fail "Write did not verify. The saved copy is on the card"
+	;;
+*)
+	fail "Unknown request. Nothing changed"
+	;;
+esac
