@@ -1,14 +1,14 @@
 format=1
 channel=brick
-version=0.14.0
-serial=14
-name=v0.14-updates
+version=0.14.1
+serial=15
+name=v0.14.1-boot-lights
 min_from=0
-note=Updates over Wi-Fi. Fixes for Play together, a roomier Menu, boot lights.
+note=Boot lights come on from the start; deeper pink
 parts=launcher+game
-size=14832204
+size=14835534
 file 3daa9a3066478cfe4c218f80f038453d17428517b469ae894d47d8a53e6d2f14 603600 .system/tg5040/bin/minarch.elf
-file ee8072f1ee146218d86289975bc7563664a20278b4ce36d8c49969bbff111d9a 5563 .userdata/tg5040/auto.sh
+file 26e8c2d1cd4f18bceb6de782f30e907f18244f1b8142eea3f77e5ad6e75bc210 7159 .userdata/tg5040/auto.sh
 file 35a4b3f3bb032d7e3f0d6c7ff878e1faf8f3bcb464d6382c090253a41e74dba0 5813 Tools/tg5040/Pocket Launcher.pak/bootlogo.sh
 file 9a5faa87ecc752e32d9d7b1f62e10d698d03a0b5a1d6d9f65d41345ebd19e464 7292 Tools/tg5040/Pocket Launcher.pak/launch.sh
 file ffcca38841adb694b6f380647e15f17c446a4d1656fed51a1e2041d064c94cc8 4563 Tools/tg5040/Pocket Launcher.pak/licenses/LICENSE-NextUI.txt
@@ -23,7 +23,7 @@ file 7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da 4456 Tools
 file 564ce565c371c5e5bbf286006565a7c9aa55a9f56e7ca58d56e05d649dd61a72 4495 Tools/tg5040/Pocket Launcher.pak/licenses/OFL-spacegrotesk.txt
 file 75d3c082fe2ad5201405001b49b88f8e22ea26139c9d8d5dda794d3ab9a9ec2c 1807 Tools/tg5040/Pocket Launcher.pak/licenses/PUBLIC-DOMAIN-tweetnacl.txt
 file d33e6433ff12ac9a2f5273e88ec91d7192fbd7a7a73466ec98f4c8c1f7463abe 174 Tools/tg5040/Pocket Launcher.pak/pak.json
-file 4017bc7d292a5b2b324960ed882ad44e2444c82d86c3d7aaa06c41484c6ca6b2 581296 Tools/tg5040/Pocket Launcher.pak/pocket.elf
+file fee64d24b31425168a298fd32ace19319c5c266ee1e77b6227eb9b7e93329721 583024 Tools/tg5040/Pocket Launcher.pak/pocket.elf
 file 65fbf76d95651697275e19db4d717c0e95a789ddd3476478b05292104db278a0 78384 Tools/tg5040/Pocket Launcher.pak/res/ChakraPetch-Bold.ttf
 file 6a3412f058c7d8dfd9170c41e85ade48e5156ecb89356110ca57a0a27734af46 135580 Tools/tg5040/Pocket Launcher.pak/res/IBMPlexMono-Regular.ttf
 file d3c38e55c78f5b0f28009fddba4834ec503278936a5986032424c9bd2d23aa46 140216 Tools/tg5040/Pocket Launcher.pak/res/IBMPlexMono-SemiBold.ttf
@@ -175,4 +175,4 @@ file 3687166a42147a8e8b5868dddf60a406c264deab8c4e0a788fa7b973af7aa100 45529 Tool
 file 8ae1c7f983d837c6c19de6eb4de62fba03f9b4b9f714833ae8add8bab009f971 44350 Tools/tg5040/Pocket Launcher.pak/res/tile_off.png
 file df8223d10336ce2e53b5a4e1e99227cf30eb068dc938e292540c72cf2b5fcec2 99552 Tools/tg5040/Pocket Launcher.pak/res/tile_on.png
 file 99f9b124602e7244ce4bcff5d77a8f84d4bea84429d89d92470103b941ed333c 23154 Tools/tg5040/Pocket Launcher.pak/update-apply.sh
-file 4de20b6a7f03c11754b3e4192b937fca30aa3dd8d924d90775613bf6abbbf562 44 Tools/tg5040/Pocket Launcher.pak/version.txt
+file a0d1412956e57901d956762aa988804c7f96d35cacaa74b42fda3230d10f72c9 50 Tools/tg5040/Pocket Launcher.pak/version.txt

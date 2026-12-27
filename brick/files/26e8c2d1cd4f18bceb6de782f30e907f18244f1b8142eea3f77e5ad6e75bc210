@@ -6,6 +6,26 @@ PL="$SDCARD_PATH/Tools/$PLATFORM/Pocket Launcher.pak"
 [ -f "$PL/launch.sh" ] && [ -f "$PL/pocket.elf" ] || exit 0
 [ -f "$SDCARD_PATH/pocket-off.txt" ] && exit 0
 
+# Boot lights, first thing: the two F lights come on teal (left) and pink (right) here, seconds before the launcher's
+# animation can take them over. NextUI switched every light off just before it called this file. The colours, already
+# dimmed to the animation's starting level, and the owner's F intensity come from a note the launcher keeps
+# (pocket-bootlights.txt); intensity 0 there, or in the saved light settings, means lights off and nothing is written.
+LEDS="${POCKET_LED_DIR:-/sys/class/led_anim}"; BN="$SDCARD_PATH/.userdata/shared/pocket-bootlights.txt"
+if [ -d "$LEDS" ]; then
+	B1=$(sed -n 's/^f1=\([0-9A-Fa-f]\{6\}\)$/\1/p' "$BN" 2>/dev/null | head -n 1); B2=$(sed -n 's/^f2=\([0-9A-Fa-f]\{6\}\)$/\1/p' "$BN" 2>/dev/null | head -n 1)
+	BB=$(sed -n 's/^bright=\([0-9]\{1,3\}\)$/\1/p' "$BN" 2>/dev/null | head -n 1)
+	[ -n "$BB" ] || BB=$(sed -n '/^\[f1\]/,/^\[f2\]/s/^brightness=\([0-9]\{1,3\}\).*/\1/p' "$SDCARD_PATH/.userdata/shared/ledsettings_brick.txt" 2>/dev/null | head -n 1)
+	if [ -n "$BB" ] && [ "$BB" -gt 0 ] 2>/dev/null; then
+		[ "$BB" -le 100 ] || BB=100
+		echo "$BB" > "$LEDS/max_scale_f1f2" 2>/dev/null
+		for z in f1 f2; do
+			[ $z = f1 ] && c="${B1:-004B13}" || c="${B2:-4B041C}"
+			echo -1 > "$LEDS/effect_cycles_$z"; echo 1000 > "$LEDS/effect_duration_$z"; echo "$c" > "$LEDS/effect_rgb_hex_$z"; echo 4 > "$LEDS/effect_$z"
+		done 2>/dev/null
+		BOOTL="on f1=${B1:-004B13} f2=${B2:-4B041C} intensity=$BB at uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
+	else BOOTL="off (F intensity ${BB:-not known})"; fi
+fi
+
 # The power log: one line for every start of the Brick and one before every power-off or restart, with the date, the
 # time since power-on, whether USB power is there and the battery. It is only ever added to (the last 200 lines are
 # kept), so a Brick that came back on after being switched off can be read from it afterwards.
@@ -23,6 +43,7 @@ safe() { v=$(sed -n 's/^powerOffProtection=//p' "$SDCARD_PATH/.userdata/shared/m
 if [ -f "$PLOG" ]; then tail -n 200 "$PLOG" > "$PLOG.new" 2>/dev/null && mv -f "$PLOG.new" "$PLOG"; fi
 NOTE=n; [ -f "$SDCARD_PATH/.userdata/shared/.minui/auto_resume.txt" ] && NOTE=y
 plog "boot uptime=$(up) usb=$(usb) battery=$(bat) resume-note=$NOTE"
+plog "boot lights: ${BOOTL:-no lights on this device}"
 # what NextUI's power-off tool wrote the last time it ran (it keeps this in the Brick's own memory)
 POFF="${POCKET_POWEROFFLOG:-/root/powerofflog.txt}"
 [ -f "$POFF" ] && cp -f "$POFF" "${LOGS_PATH:-/tmp}/pocket-powerofflog.txt" 2>/dev/null
