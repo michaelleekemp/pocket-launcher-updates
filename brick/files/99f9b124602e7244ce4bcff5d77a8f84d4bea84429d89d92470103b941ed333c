@@ -1,0 +1,398 @@
+#!/bin/sh
+# Pocket Launcher: puts a downloaded update in place, and takes it back if it does not start.
+# The launcher only downloads (src/pocket_update.h); this script does the installing, before the launcher is running,
+# called from launch.sh. The whole design is in UPDATES.md.
+#
+#   sh update-apply.sh boot          at every start of launch.sh: finish an interrupted install or return, install a
+#                                    staged update, and look after the trial of a freshly installed version
+#   sh update-apply.sh failed-start  the launcher ended by itself without asking for anything
+#   sh update-apply.sh failed-boot   auto.sh gave up on the launcher (three quick failures)
+#   sh update-apply.sh rollback      put the kept previous version back now
+#   sh update-apply.sh confirm       the new version is fine: end its trial
+#   sh update-apply.sh status        say what is installed, staged and on trial
+# Exit status: 0 nothing for the caller to do; 10 the launcher should be started once more (still on trial);
+#              11 files were changed (installed or put back): start launch.sh afresh; 1 something could not be done.
+#
+# What it may touch, and nothing else: the launcher's folder (Tools/tg5040/Pocket Launcher.pak/), the in-game program
+# (.system/tg5040/bin/minarch.elf), the boot hook (.userdata/tg5040/auto.sh), its own folders (.pocket-update/ and
+# .pocket-rollback/previous/) and the state file (.userdata/shared/pocket-update.txt). Games, saves, settings, the stock
+# in-game program kept as minarch-stock.elf and every other file are never read, moved or removed.
+#
+# Power may go at any moment. Every step is written into .pocket-update/journal.txt before it begins (lines are only
+# ever added), every file is copied to <name>.new, checked by SHA-256 and only then moved over the old one, and the old
+# version is copied to .pocket-rollback/previous/ and checked before the first file is replaced. Run again after a
+# cut, the script carries on from the journal: forwards if the downloaded files are still good, back to the kept
+# previous version if they are not. It ends with all of one version on the card, never a mix.
+#
+# Plain POSIX sh for busybox. Tools used: cp mv rm mkdir sync sha256sum cat sed grep cut. No other program.
+LC_ALL=C; export LC_ALL
+
+# A script that replaces its own file must not be read from that file while it works: run from a copy in /tmp.
+if [ -z "$POCKET_UA_COPY" ]; then
+	SELF="${POCKET_TMP:-/tmp}/pocket-update-apply.$$.sh"
+	if cp "$0" "$SELF" 2>/dev/null; then POCKET_UA_COPY="$SELF"; export POCKET_UA_COPY; sh "$SELF" "$@"; RC=$?; rm -f "$SELF"; exit $RC; fi
+fi
+
+CARD="${POCKET_CARD:-${SDCARD_PATH:-/mnt/SDCARD}}"
+U="$CARD/.pocket-update"
+STATE="$CARD/.userdata/shared/pocket-update.txt"
+PAKREL="Tools/tg5040/Pocket Launcher.pak"
+GAMEREL=".system/tg5040/bin/minarch.elf"
+HOOKREL=".userdata/tg5040/auto.sh"
+PREV="$CARD/.pocket-rollback/previous"
+J="$U/journal.txt"
+LIST="$U/applying.txt"
+TICKS=0
+SYNC=sync; [ -n "$POCKET_UA_NOSYNC" ] && SYNC=:     # tests only
+
+say() { echo "update-apply: $*"; }
+# Tests only. POCKET_UA_DIE_AT=<n>: die, as if the power went, at the n-th checkpoint. POCKET_UA_NOTES_FAIL_AT=<n>: from
+# the n-th checkpoint on, the journal and the state file cannot be written (as on a card gone read-only or full).
+# POCKET_UA_BIG_FAIL_AT=<n>: from the n-th checkpoint on, no file over 32 KB can be written (as on a full card).
+tick() {
+	TICKS=$((TICKS + 1))
+	[ -n "$POCKET_UA_TICKLOG" ] && echo "$TICKS $1" >> "$POCKET_UA_TICKLOG"
+	if [ -n "$POCKET_UA_DIE_AT" ] && [ "$TICKS" = "$POCKET_UA_DIE_AT" ]; then kill -9 $$; fi
+	if [ -n "$POCKET_UA_NOTES_FAIL_AT" ] && [ "$TICKS" = "$POCKET_UA_NOTES_FAIL_AT" ]; then J="$U/pending.txt/no/journal.txt"; STATE="$U/pending.txt/no/state.txt"; fi
+	if [ -n "$POCKET_UA_BIG_FAIL_AT" ] && [ "$TICKS" = "$POCKET_UA_BIG_FAIL_AT" ]; then ulimit -f 64; fi
+	return 0
+}
+sha_of() { if [ -f "$1" ]; then H=$(sha256sum < "$1" 2>/dev/null); echo "${H%% *}"; else echo ""; fi; }
+# mv over an existing file; where the card's driver refuses that, the old file is removed first. The caller has
+# checked the new file, and the old one is in previous/ by then.
+put() { mv -f "$1" "$2" 2>/dev/null || { rm -f "$2"; mv "$1" "$2"; }; }
+# the only places a file may be written to or removed from
+allowed() {
+	case "$1" in *[!\ -~]*|*\\*|/*|"") return 1 ;; esac
+	case "$1" in
+		"$GAMEREL"|"$HOOKREL") return 0 ;;
+		"$PAKREL"/*) R=${1#"$PAKREL"/}; case "$R" in ""|.*|*/.*|*/|*//*) return 1 ;; esac; return 0 ;;
+	esac
+	return 1
+}
+
+# (Where a file is emptied or created, "true > file" is used and never ": > file": when the redirection fails, as on
+# a full card, the shell must carry on and report it, and for ":" the rules of sh make it stop altogether.)
+# ---- the state file (shared with the launcher): key=value lines ----
+state_file() { if [ -f "$STATE" ]; then echo "$STATE"; else echo "$STATE.new"; fi; }
+state_get() { F=$(state_file); [ -f "$F" ] || { echo ""; return 0; }; V=$(sed -n "s/^$1=//p" "$F"); echo "${V%%
+*}"; }
+# The new content is built beside the file and checked line for line before it takes the file's place: on a full card
+# the old state file stays as it is and state_set says so (status 1).
+state_set() {   # key value [key value ...]
+	mkdir -p "${STATE%/*}" 2>/dev/null; F=$(state_file); rm -f "$STATE.tmp" "$STATE.tmp2" 2>/dev/null
+	if [ -f "$F" ]; then cat "$F" > "$STATE.tmp" 2>/dev/null || return 1; else true > "$STATE.tmp" 2>/dev/null || return 1; fi
+	while [ $# -ge 2 ]; do
+		{ grep -v "^$1=" "$STATE.tmp"; echo "$1=$2"; } > "$STATE.tmp2" 2>/dev/null || { rm -f "$STATE.tmp" "$STATE.tmp2"; return 1; }
+		grep -q -x -F -e "$1=$2" "$STATE.tmp2" || { rm -f "$STATE.tmp" "$STATE.tmp2"; return 1; }
+		# every line that was there before (other than the one being set) must still be there
+		while IFS= read -r L; do case "$L" in "$1="*|"") continue ;; esac; grep -q -x -F -e "$L" "$STATE.tmp2" || { rm -f "$STATE.tmp" "$STATE.tmp2"; return 1; }; done < "$STATE.tmp"
+		mv -f "$STATE.tmp2" "$STATE.tmp" || return 1; shift 2
+	done
+	$SYNC; [ -f "$STATE" ] && rm -f "$STATE.new"
+	put "$STATE.tmp" "$STATE.new" && $SYNC && put "$STATE.new" "$STATE" || return 1
+	$SYNC; return 0
+}
+kv() { V=$(sed -n "s/^$2=//p" "$1" 2>/dev/null); echo "${V%%
+*}"; }
+installed_id() {   # sets IS IV IN: what is on the card now (the launcher folder's own version file wins)
+	IS=$(state_get installed_serial); IV=$(state_get installed_version); IN=$(state_get installed_name)
+	if [ -f "$CARD/$PAKREL/version.txt" ]; then S=$(kv "$CARD/$PAKREL/version.txt" serial); case "$S" in ""|*[!0-9]*) ;; *) IS=$S; IV=$(kv "$CARD/$PAKREL/version.txt" version); IN=$(kv "$CARD/$PAKREL/version.txt" name) ;; esac; fi
+	[ -n "$IS" ] || IS=0
+}
+
+# ---- the journal: lines are only added; a line cut short by a power loss is closed by the next one's leading newline ----
+# jadd says (status 1) when the line did not get onto the card: no step may begin whose line is not there.
+jadd() { { echo; echo "$*"; } >> "$J" 2>/dev/null || return 1; $SYNC; S=""; while IFS= read -r L; do S=$L; done < "$J"; [ "$S" = "$*" ]; }
+jstep() { S=""; while IFS= read -r L; do case "$L" in "step 1"|"step 2"|"step 3"|"step 4"|"step 5") S=${L#step } ;; esac; done < "$J"; echo "$S"; }
+jrollback() { S=""; while IFS= read -r L; do case "$L" in "rollback "*" end") S=${L#rollback }; S=${S% end} ;; esac; done < "$J"; echo "$S"; }
+
+# ---- the list of a version's files: "file <sha256> <size> <path>" lines between a first line and "end" ----
+each_file() {   # list file, function to call with FSHA FSIZE FPATH set
+	while IFS= read -r L; do
+		case "$L" in "file "*) R=${L#file }; FSHA=${R%% *}; R=${R#* }; FSIZE=${R%% *}; FPATH=${R#* }; "$2" || return 1 ;; esac
+	done < "$1"
+	return 0
+}
+chk_line() { allowed "$FPATH" || return 1; case "$FSHA" in *[!0-9a-f]*) return 1 ;; esac; [ "${#FSHA}" = 64 ] || return 1; case "$FSIZE" in ""|*[!0-9]*) return 1 ;; esac; N=$((N + 1)); return 0; }
+list_ok() {
+	[ -f "$1" ] || return 1
+	[ "$(sed -n '1p' "$1")" = "pocket-update-pending 1" ] || return 1
+	[ "$(sed -n '$p' "$1")" = "end" ] || return 1
+	N=0; each_file "$1" chk_line || return 1
+	C=$(kv "$1" count); [ "$N" -ge 1 ] && [ "$N" -le 400 ] && [ "$N" = "$C" ] || return 1
+	S=$(kv "$1" serial); case "$S" in ""|0|*[!0-9]*) return 1 ;; esac
+	grep -q "^file [0-9a-f]* [0-9]* $PAKREL/pocket.elf\$" "$1" && grep -q "^file [0-9a-f]* [0-9]* $PAKREL/launch.sh\$" "$1"
+}
+paths_of() { sed -n 's/^file [0-9a-f]* [0-9]* //p' "$1"; }
+
+# ---- step 1: every file the list names is either on the card already or downloaded, and good ----
+staged_one() { [ "$(sha_of "$CARD/$FPATH")" = "$FSHA" ] && return 0; [ "$(sha_of "$U/$SERIAL/files/$FSHA")" = "$FSHA" ]; }
+
+# ---- step 2: keep the version that is on the card now ----
+snap_file() {
+	D="$PREV.new/card/$1"; mkdir -p "${D%/*}" || return 1
+	cp "$CARD/$1" "$D" || return 1
+	H=$(sha_of "$CARD/$1"); [ -n "$H" ] || return 1
+	echo "$H  ./$1" >> "$PREV.new/SHA256SUMS.part" || return 1
+	KEPT=$((KEPT + 1)); tick "kept $1"
+}
+snap_dir() {   # folder on the card, the same folder as a card-relative path
+	for E in "$1"/* "$1"/.[!.]*; do
+		[ -e "$E" ] || continue
+		B=${E##*/}
+		if [ -d "$E" ]; then snap_dir "$E" "$2/$B" || return 1
+		elif [ -f "$E" ]; then case "$B" in *.new) continue ;; esac; allowed "$2/$B" || continue; snap_file "$2/$B" || return 1
+		fi
+	done
+	return 0
+}
+sums_ok() {   # a kept version: every file matches its SHA256SUMS
+	[ -s "$1/SHA256SUMS" ] || return 1
+	while IFS= read -r L; do H=${L%%  *}; P=${L#*  ./}; [ -n "$H" ] && [ "$(sha_of "$1/card/$P")" = "$H" ] || return 1; done < "$1/SHA256SUMS"
+	return 0
+}
+snapshot() {
+	rm -rf "$PREV.new" "$PREV.old"; mkdir -p "$PREV.new/card" || return 1
+	KEPT=0; true > "$PREV.new/SHA256SUMS.part" || return 1
+	[ -f "$CARD/$GAMEREL" ] && { snap_file "$GAMEREL" || return 1; }
+	snap_dir "$CARD/$PAKREL" "$PAKREL" || return 1
+	[ -f "$CARD/$HOOKREL" ] && { snap_file "$HOOKREL" || return 1; }
+	installed_id; { echo "serial=$IS"; echo "version=$IV"; echo "name=$IN"; } > "$PREV.new/info.txt" || return 1
+	[ -f "$U/installed.txt" ] && { cp "$U/installed.txt" "$PREV.new/installed.txt" || return 1; }
+	mv "$PREV.new/SHA256SUMS.part" "$PREV.new/SHA256SUMS" || return 1
+	$SYNC; tick "kept copy written"
+	N=0; while IFS= read -r L; do N=$((N + 1)); done < "$PREV.new/SHA256SUMS"; [ "$N" = "$KEPT" ] || return 1
+	[ "$(kv "$PREV.new/info.txt" serial)" = "$IS" ] || return 1
+	sums_ok "$PREV.new" || return 1
+	tick "kept copy checked"
+	[ -d "$PREV" ] && { mv "$PREV" "$PREV.old" || return 1; }
+	tick "old kept copy moved aside"
+	mv "$PREV.new" "$PREV" || { [ -d "$PREV.old" ] && mv "$PREV.old" "$PREV"; return 1; }
+	rm -rf "$PREV.old"; $SYNC
+	return 0
+}
+
+# ---- step 3: the new files, one by one ----
+place() {   # source file, wanted sha256, card-relative path
+	DST="$CARD/$3"
+	if [ "$(sha_of "$DST")" = "$2" ]; then rm -f "$DST.new"; return 0; fi
+	allowed "$3" || return 1
+	mkdir -p "${DST%/*}" || return 1
+	rm -f "$DST.new"; cp "$1" "$DST.new" || { rm -f "$DST.new"; return 1; }
+	tick "copied $3"; $SYNC
+	[ "$(sha_of "$DST.new")" = "$2" ] || { rm -f "$DST.new"; return 1; }
+	tick "checked $3"
+	put "$DST.new" "$DST" || return 1
+	tick "placed $3"
+	return 0
+}
+place_one() { place "$U/$SERIAL/files/$FSHA" "$FSHA" "$FPATH"; }
+final_one() { [ "$(sha_of "$CARD/$FPATH")" = "$FSHA" ]; }
+
+# ---- step 4: files of the old launcher that the new one no longer has (inside the launcher's folder only) ----
+drop_old() {
+	OLD="$U/installed.txt"; paths_of "$LIST" > "$U/newpaths.tmp"
+	if [ -f "$OLD" ]; then paths_of "$OLD" > "$U/oldpaths.tmp"; else sed -n 's/^[0-9a-f]*  \.\///p' "$PREV/SHA256SUMS" > "$U/oldpaths.tmp" 2>/dev/null; fi
+	while IFS= read -r P; do
+		case "$P" in "$PAKREL"/*) ;; *) continue ;; esac
+		allowed "$P" || continue
+		grep -q -x -F -e "$P" "$U/newpaths.tmp" && continue
+		[ -f "$CARD/$P" ] && { rm -f "$CARD/$P"; say "removed $P (not part of the new version)"; tick "removed $P"; }
+	done < "$U/oldpaths.tmp"
+	rm -f "$U/newpaths.tmp" "$U/oldpaths.tmp"
+	return 0
+}
+
+# ---- step 5: say so ----
+finish_apply() {
+	if [ -f "$LIST" ]; then
+		SERIAL=$(kv "$LIST" serial)
+		# every file is in place and checked by now: the download is no longer needed, and removing it makes room first
+		[ -f "$U/$SERIAL/manifest.txt" ] && cp "$U/$SERIAL/manifest.txt" "$U/installed-manifest.txt" 2>/dev/null
+		[ -f "$U/$SERIAL/manifest.sig" ] && cp "$U/$SERIAL/manifest.sig" "$U/installed-manifest.sig" 2>/dev/null
+		case "$SERIAL" in ""|*[!0-9]*) ;; *) rm -rf "$U/$SERIAL" ;; esac
+		tick "download removed"
+		rm -f "$U/started.txt" "$U/trial-starts"
+		if ! state_set installed_serial "$SERIAL" installed_version "$(kv "$LIST" version)" installed_name "$(kv "$LIST" name)" trial "$SERIAL" result updated result_serial "$SERIAL"; then
+			say "the new files are in place but the state file could not be written: finishing at the next start"; return 1; fi
+		tick "state written"
+		cp "$LIST" "$U/installed.txt.new" && $SYNC && put "$U/installed.txt.new" "$U/installed.txt" || { say "the installed list could not be written: finishing at the next start"; return 1; }
+		tick "installed list written"
+		rm -f "$U/pending.txt" "$LIST"
+	fi
+	$SYNC; rm -f "$J"; $SYNC
+	say "installed version $(state_get installed_version) (serial $(state_get installed_serial)); its next start is a trial"
+	return 0
+}
+
+# ---- going back: the kept previous version over whatever is there ----
+restore_one() {
+	[ "$(sha_of "$CARD/$P")" = "$H" ] && { rm -f "$CARD/$P.new"; return 0; }
+	place "$PREV/card/$P" "$H" "$P"
+}
+# The journal line "rollback <bad serial> <result word> end" is written before the first file goes back, so a cut
+# during the return is finished as a return.
+finish_rollback() {
+	RB=$(jrollback); BAD=${RB%% *}; RES=${RB#* }
+	if ! sums_ok "$PREV"; then say "the kept previous version is damaged: cannot go back"; return 1; fi
+	while IFS= read -r L; do H=${L%%  *}; P=${L#*  ./}; allowed "$P" || continue; restore_one || { say "could not put back $P"; return 1; }; done < "$PREV/SHA256SUMS"
+	tick "previous files back"
+	# files the newer version brought that the previous one never had
+	if [ -f "$U/rollback-list.txt" ]; then
+		sed -n 's/^[0-9a-f]*  \.\///p' "$PREV/SHA256SUMS" > "$U/oldpaths.tmp"
+		paths_of "$U/rollback-list.txt" > "$U/newpaths.tmp"
+		while IFS= read -r P; do
+			case "$P" in "$PAKREL"/*) ;; *) continue ;; esac
+			allowed "$P" || continue
+			grep -q -x -F -e "$P" "$U/oldpaths.tmp" && continue
+			[ -f "$CARD/$P" ] && { rm -f "$CARD/$P"; tick "removed added $P"; }
+		done < "$U/newpaths.tmp"
+		rm -f "$U/newpaths.tmp" "$U/oldpaths.tmp"
+	fi
+	$SYNC; tick "added files removed"
+	while IFS= read -r L; do H=${L%%  *}; P=${L#*  ./}; [ "$(sha_of "$CARD/$P")" = "$H" ] || { say "check after going back failed at $P"; return 1; }; done < "$PREV/SHA256SUMS"
+	case "$BAD" in ""|0|*[!0-9]*) state_set installed_serial "$(kv "$PREV/info.txt" serial)" installed_version "$(kv "$PREV/info.txt" version)" installed_name "$(kv "$PREV/info.txt" name)" trial 0 result "$RES" result_serial 0 ;;
+		*) state_set installed_serial "$(kv "$PREV/info.txt" serial)" installed_version "$(kv "$PREV/info.txt" version)" installed_name "$(kv "$PREV/info.txt" name)" trial 0 result "$RES" result_serial "$BAD" bad_serial "$BAD" ;; esac || { say "the previous files are back but the state file could not be written: finishing at the next start"; return 1; }
+	tick "state written (back)"
+	if [ -f "$PREV/installed.txt" ]; then cp "$PREV/installed.txt" "$U/installed.txt.new" && $SYNC && put "$U/installed.txt.new" "$U/installed.txt" || return 1; else rm -f "$U/installed.txt"; fi
+	tick "installed list back"
+	S=$(kv "$LIST" serial); case "$S" in ""|*[!0-9]*) ;; *) rm -rf "$U/$S" ;; esac
+	rm -f "$U/pending.txt" "$LIST" "$U/rollback-list.txt" "$U/started.txt" "$U/trial-starts" "$U/installed-manifest.txt" "$U/installed-manifest.sig"
+	$SYNC; rm -f "$J"; $SYNC
+	say "the previous version (serial $(state_get installed_serial)) is back: $RES"
+	return 0
+}
+start_rollback() {   # bad serial (or 0), result word
+	if ! sums_ok "$PREV"; then say "the kept previous version is missing or damaged: nothing changed"; return 1; fi
+	mkdir -p "$U"
+	# going back needs no download: an unfinished install's download is removed first, which makes room on a full card
+	# (if the power goes right here, the carry-on finds the download gone and comes back to this point)
+	if [ -f "$J" ] && [ -f "$LIST" ]; then S=$(kv "$LIST" serial); case "$S" in ""|*[!0-9]*) ;; *) rm -rf "$U/$S" ;; esac; fi
+	if [ -f "$LIST" ]; then cp "$LIST" "$U/rollback-list.tmp"; elif [ -f "$U/installed.txt" ]; then cp "$U/installed.txt" "$U/rollback-list.tmp"; else true > "$U/rollback-list.tmp"; fi || { say "the card cannot be written: the return is put off to the next start"; return 1; }
+	$SYNC; put "$U/rollback-list.tmp" "$U/rollback-list.txt" || return 1
+	tick "return list written"
+	jadd "rollback $1 $2 end" || { say "the journal cannot be written: the return is put off to the next start"; return 1; }
+	tick "return begun"
+	finish_rollback
+}
+
+# ---- installing: fresh, or carrying on from the journal ----
+give_up_clean() {   # result word: nothing on the card was changed
+	say "$2"; state_set result "$1" result_serial "$SERIAL"
+	rm -f "$U/pending.txt" "$LIST" "$J"; rm -rf "$PREV.new"; $SYNC
+	return 0
+}
+run_apply() {
+	STEP=""
+	if [ -f "$J" ]; then
+		if [ -n "$(jrollback)" ]; then say "carrying on with the return that was cut short"; finish_rollback && return 11; return 1; fi
+		STEP=$(jstep)
+		if [ "$STEP" = 5 ]; then finish_apply || return 1; return 11; fi
+		if ! list_ok "$LIST"; then
+			# before "step 3" is in the journal no file was touched: without a readable list the install is simply dropped
+			if [ -z "$STEP" ] || [ "$STEP" = 1 ] || [ "$STEP" = 2 ]; then rm -f "$J" "$LIST"; STEP=""; else say "the install list is unreadable after step $STEP: going back"; start_rollback 0 restored-after-failure && return 11; return 1; fi
+		else say "carrying on with the install that was cut short at step $STEP"
+		fi
+	fi
+	if [ -z "$STEP" ]; then
+		[ -f "$U/pending.txt" ] || { rm -f "$LIST" "$J"; return 0; }
+		if ! list_ok "$U/pending.txt"; then SERIAL=0; give_up_clean download-damaged "the staged list is not valid: nothing changed"; return 0; fi
+		SERIAL=$(kv "$U/pending.txt" serial)
+		say "installing version $(kv "$U/pending.txt" version) (serial $SERIAL)"
+		if ! each_file "$U/pending.txt" staged_one; then give_up_clean download-damaged "a downloaded file is missing or damaged ($FPATH): nothing changed"; return 0; fi
+		tick "download checked"
+		rm -f "$LIST"; cp "$U/pending.txt" "$U/applying.tmp" && $SYNC && mv "$U/applying.tmp" "$LIST" || { give_up_clean no-room "the card could not be written: nothing changed"; return 0; }
+		tick "list in place"
+		jadd "apply $SERIAL" && jadd "step 1" || { give_up_clean no-room "the journal could not be written (card full?): nothing changed"; return 0; }
+		STEP=1; tick "journal begun"
+	fi
+	SERIAL=$(kv "$LIST" serial)
+	if [ "$STEP" = 1 ]; then
+		if ! snapshot; then give_up_clean no-room "the installed version could not be kept (card full?): nothing changed"; return 0; fi
+		tick "previous kept"
+		jadd "step 2" || { give_up_clean no-room "the journal could not be written (card full?): nothing changed"; return 0; }
+		STEP=2; tick "step 2 noted"
+	fi
+	if [ "$STEP" = 2 ] || [ "$STEP" = 3 ]; then
+		if [ "$STEP" = 2 ]; then
+			# from this line on files are replaced: without it on the card, not one file is touched
+			jadd "step 3" || { give_up_clean no-room "the journal could not be written (card full?): nothing changed"; return 0; }
+			STEP=3; tick "step 3 noted"
+		fi
+		if ! each_file "$LIST" place_one; then say "could not place $FPATH: going back to the previous version"; start_rollback 0 restored-after-failure && return 11; return 1; fi
+		$SYNC
+		if ! each_file "$LIST" final_one; then say "check after copying failed at $FPATH: going back"; start_rollback 0 restored-after-failure && return 11; return 1; fi
+		tick "all files placed"
+		# (if these two lines cannot be written, the work goes on all the same: a carry-on from step 3 finds every file in place)
+		jadd "step 4"; STEP=4
+		tick "step 4 noted"
+	fi
+	if [ "$STEP" = 4 ]; then
+		drop_old
+		$SYNC; tick "old files removed"
+		jadd "step 5"; STEP=5
+		tick "step 5 noted"
+	fi
+	finish_apply || return 1
+	return 11
+}
+
+# ---- the trial of a new version ----
+trial_serial() { V=$(state_get trial); case "$V" in ""|0|*[!0-9]*) echo "" ;; *) echo "$V" ;; esac; }
+started_ok() { [ -f "$U/started.txt" ] && [ "$(sed -n '1p' "$U/started.txt")" = "$1" ]; }
+starts() { V=$(sed -n '1p' "$U/trial-starts" 2>/dev/null); case "$V" in ""|*[!0-9]*) echo 0 ;; *) echo "$V" ;; esac; }
+confirm() { TS=$(trial_serial); state_set trial 0; rm -f "$U/started.txt" "$U/trial-starts"; $SYNC; [ -n "$TS" ] && say "version with serial $TS started fine: its trial is over"; return 0; }
+trial_rollback() {   # the trial's serial
+	say "the new version (serial $1) did not start: putting the previous version back"
+	if start_rollback "$1" returned-to-previous; then return 11; fi
+	# nothing to go back to: stop trying, and leave a word for whoever starts next
+	if [ ! -f "$J" ]; then state_set trial 0 result previous-damaged result_serial "$1"; rm -f "$U/started.txt" "$U/trial-starts"; fi
+	return 1
+}
+# counts one more start of a version on trial; the third start without the "started fine" mark is the return
+trial_step() {
+	TS=$(trial_serial); [ -n "$TS" ] || return 0
+	if started_ok "$TS"; then confirm; return 0; fi
+	C=$(starts)
+	if [ "$C" -ge 2 ]; then trial_rollback "$TS"; return $?; fi
+	mkdir -p "$U"; echo $((C + 1)) > "$U/trial-starts"; $SYNC
+	say "version with serial $TS is on trial: start $((C + 1)) of 2"
+	return 10
+}
+
+case "${1:-boot}" in
+	boot)
+		R=0
+		if [ -f "$J" ] || [ -f "$U/pending.txt" ]; then run_apply; R=$?; [ "$R" = 11 ] && exit 11; fi
+		trial_step; T2=$?
+		[ "$T2" = 11 ] && exit 11
+		[ "$R" = 1 ] || [ "$T2" = 1 ] && exit 1
+		exit 0 ;;
+	apply) run_apply; exit $? ;;
+	failed-start)
+		[ -f "$J" ] && { run_apply; exit $?; }
+		TS=$(trial_serial); [ -n "$TS" ] || exit 0
+		started_ok "$TS" && exit 0
+		trial_step; exit $? ;;
+	failed-boot)
+		[ -f "$J" ] && { run_apply; exit $?; }
+		TS=$(trial_serial); [ -n "$TS" ] || exit 0
+		started_ok "$TS" && exit 0
+		trial_rollback "$TS"; exit $? ;;
+	rollback)
+		if [ -f "$J" ]; then run_apply; exit $?; fi
+		installed_id; TS=$(trial_serial)
+		if start_rollback "${TS:-$IS}" returned-to-previous; then exit 11; fi
+		[ -f "$J" ] || state_set result nothing-to-return-to result_serial 0
+		exit 1 ;;
+	confirm) confirm; exit 0 ;;
+	status)
+		installed_id; say "installed: serial $IS version ${IV:-?} name ${IN:-?}"
+		[ -f "$U/pending.txt" ] && say "staged: serial $(kv "$U/pending.txt" serial) version $(kv "$U/pending.txt" version)"
+		[ -f "$J" ] && say "an install or return was cut short and will carry on at the next start"
+		TS=$(trial_serial); [ -n "$TS" ] && say "on trial: serial $TS, starts so far $(starts)"
+		if sums_ok "$PREV"; then say "kept previous version: serial $(kv "$PREV/info.txt" serial), intact"; else say "kept previous version: none, or damaged"; fi
+		exit 0 ;;
+	*) say "unknown command: $1"; exit 1 ;;
+esac

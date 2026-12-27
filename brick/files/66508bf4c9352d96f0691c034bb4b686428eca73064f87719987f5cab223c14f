@@ -1,0 +1,9 @@
+res/cacert.pem
+
+The list of public web certificate authorities that the launcher gives to curl when it downloads box art, checks
+for updates and reads a Wi-Fi sign-in page. It holds public certificates only.
+
+It is the bundle of the Debian package ca-certificates (version 20250419), which is built from the list Mozilla
+keeps for its own programs. Mozilla's list is under the Mozilla Public License 2.0; the text is in MPL-2.0.txt in
+this folder. Source of the list: https://wiki.mozilla.org/CA and the Debian package's own sources at
+https://tracker.debian.org/pkg/ca-certificates

@@ -1,0 +1,7 @@
+{
+  "name": "Pocket Launcher",
+  "version": "0.1.0",
+  "type": "TOOL",
+  "description": "Game-first launcher with glass tiles and light control",
+  "platforms": ["tg5040"]
+}

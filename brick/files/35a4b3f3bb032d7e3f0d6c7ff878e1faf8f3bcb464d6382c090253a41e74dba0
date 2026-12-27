@@ -1,0 +1,107 @@
+#!/bin/sh
+# Pocket Launcher: changes the picture the Brick shows at power-on. Runs only when asked from the Boot logo screen.
+#   bootlogo.sh set      save the current picture to the card (first time only), then write the Pocket one
+#   bootlogo.sh restore  put the saved picture back
+#   bootlogo.sh status   change nothing: say what this device shows now (the partition is opened read-only)
+# The card may be used in more than one device. Each device's own original picture is kept in its own folder,
+# named after that device's serial number, so one device's picture is never written to another.
+# The Pocket picture is drawn for the Brick's 1024 x 768 screen, so "set" is refused on any other model.
+# The picture is the file bootlogo.bmp on the Brick's internal boot partition (/dev/mmcblk0p1, FAT), the same file
+# NextUI's own Bootlogo tool replaces. Nothing else on that partition is read or changed.
+# The one-line result goes to /tmp/pocket_bootlogo.msg for the launcher to show.
+PAK="$(cd "$(dirname "$0")" && pwd)"
+NEW="$PAK/res/bootlogo.bmp"
+SUM="$PAK/res/bootlogo.md5"
+BASE="${USERDATA_PATH:-/mnt/SDCARD/.userdata/tg5040}/pocket-bootlogo"
+ID="${POCKET_BOOT_ID:-$(sed -n 's/^Serial[^:]*: *//p' /proc/cpuinfo 2>/dev/null | head -n 1 | tr -cd '0-9a-fA-F')}"
+case "$ID" in ''|*[!0]*) ;; *) ID="";; esac          # an all-zero serial tells nothing
+[ -n "$ID" ] || ID="unnamed-device"
+KEEP="$BASE/dev-$ID"
+STATEF="${POCKET_BOOT_STATE:-/tmp/pocket_bootlogo.state}"
+FIT=0; [ "${DEVICE:-brick}" = brick ] && FIT=1
+DEV="${POCKET_BOOT_DEV:-/dev/mmcblk0p1}"
+MNT=/tmp/pocket_boot
+MSG="${POCKET_BOOT_MSG:-/tmp/pocket_bootlogo.msg}"
+MAX=6000000          # never write a picture larger than this (bytes)
+MOUNTED=0
+
+say() { echo "$1" > "$MSG"; echo "$(date '+%F %T') $1"; }
+cleanup() { sync; if [ "$MOUNTED" = 1 ]; then umount "$MNT" 2>/dev/null; MOUNTED=0; fi; }
+fail() { cleanup; say "$1"; exit 1; }
+size() { wc -c < "$1" | tr -d ' '; }
+is_bmp() { [ "$(head -c 2 "$1" 2>/dev/null)" = "BM" ]; }
+
+mkdir -p "$KEEP" || fail "Card is not writable. Nothing changed"
+
+# where the boot partition is: POCKET_BOOT_DIR is for testing on a computer, with no mounting at all
+if [ -n "$POCKET_BOOT_DIR" ]; then
+	B="$POCKET_BOOT_DIR"
+else
+	B=$(grep "^$DEV " /proc/mounts | head -n 1 | cut -d ' ' -f 2)
+	if [ -z "$B" ]; then
+		OPT=rw; [ "$1" = status ] && OPT=ro
+		mkdir -p "$MNT" && mount -t vfat -o "$OPT" "$DEV" "$MNT" || fail "Could not open the boot partition. Nothing changed"
+		MOUNTED=1; B="$MNT"
+	fi
+fi
+CUR="$B/bootlogo.bmp"
+[ -f "$CUR" ] && is_bmp "$CUR" || fail "No boot picture found there. Nothing changed"
+
+# Is the picture in this device a Pocket one: today's, or an earlier drawing of it (their checksums are in bootlogo.old.md5)?
+OLDS="$(dirname "$NEW")/bootlogo.old.md5"
+cur_is_pocket() { cmp -s "$NEW" "$CUR" && return 0; [ -f "$OLDS" ] && grep -q "^$(md5sum < "$CUR" | cut -d ' ' -f 1)\$" "$OLDS"; }
+# A saved original from before the per-device folders belongs to the device that shows a Pocket picture.
+if [ -f "$BASE/original.bmp" ] && [ ! -f "$KEEP/original.bmp" ] && cur_is_pocket; then
+	mv "$BASE/original.bmp" "$KEEP/original.bmp" && rm -f "$BASE/state.txt"; sync
+fi
+
+case "$1" in
+status)
+	ST=0; SV=0
+	[ -f "$KEEP/original.bmp" ] && SV=1
+	if cmp -s "$NEW" "$CUR"; then ST=1; elif [ "$SV" = 1 ] && cmp -s "$KEEP/original.bmp" "$CUR"; then ST=2; fi
+	echo "$ST $SV $FIT" > "$STATEF"
+	cleanup; echo "$(date '+%F %T') status: $ST $SV $FIT (device $ID)"; exit 0
+	;;
+set)
+	[ "$FIT" = 1 ] || fail "The Pocket logo is made for the Brick's screen. Nothing changed"
+	SRC="$NEW"
+	[ -f "$SRC" ] && [ -f "$SUM" ] || fail "Pocket logo file is missing. Nothing changed"
+	[ "$(md5sum < "$SRC" | cut -d ' ' -f 1)" = "$(cut -d ' ' -f 1 < "$SUM")" ] || fail "Pocket logo file is damaged. Nothing changed"
+	if cmp -s "$SRC" "$CUR"; then echo pocket > "$KEEP/state.txt"; cleanup; say "Pocket logo is already set"; exit 0; fi
+	# keep the picture that is there now, once, and never overwrite that copy
+	if [ ! -f "$KEEP/original.bmp" ] && ! cur_is_pocket; then   # an earlier Pocket picture is never kept as "the original"
+		cp "$CUR" "$KEEP/original.tmp" && sync && cmp -s "$CUR" "$KEEP/original.tmp" && mv "$KEEP/original.tmp" "$KEEP/original.bmp" || { rm -f "$KEEP/original.tmp"; fail "Could not save the original. Nothing changed"; }
+		sync
+	fi
+	STATE=pocket; DONE="Done. Pocket logo shows at next power-on"
+	;;
+restore)
+	SRC="$KEEP/original.bmp"
+	[ -f "$SRC" ] || fail "No saved original. Nothing changed"
+	if cmp -s "$SRC" "$CUR"; then echo original > "$KEEP/state.txt"; cleanup; say "The original is already in place"; exit 0; fi
+	STATE=original; DONE="Done. Original logo shows at next power-on"
+	;;
+*)
+	fail "Unknown request. Nothing changed"
+	;;
+esac
+
+is_bmp "$SRC" || fail "That file is not a BMP picture. Nothing changed"
+NS=$(size "$SRC"); OS=$(size "$CUR")
+[ "$NS" -gt 1000 ] && [ "$NS" -le "$MAX" ] || fail "Picture size is out of range. Nothing changed"
+# room: what is free now, plus what the old picture gives back, must cover the new one with 64 KB to spare
+FREE=$(df -kP "$B" | tail -n 1 | awk '{print $4}')
+case "$FREE" in ''|*[!0-9]*) fail "Could not read free space. Nothing changed";; esac
+[ $((FREE * 1024 + OS)) -ge $((NS + 65536)) ] || fail "Not enough room on the boot partition. Nothing changed"
+
+# the write itself: same single copy NextUI's tool makes, then read back and compare
+cp "$SRC" "$CUR"; sync
+if ! cmp -s "$SRC" "$CUR"; then
+	# put back what was there, from the saved copy when the picture being replaced was the original
+	if [ "$1" = set ] && cp "$KEEP/original.bmp" "$CUR" && sync && cmp -s "$KEEP/original.bmp" "$CUR"; then fail "Write did not verify. Original put back"; fi
+	fail "Write did not verify. Run Restore original"
+fi
+echo "$STATE" > "$KEEP/state.txt"
+cleanup
+say "$DONE"

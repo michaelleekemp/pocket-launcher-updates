@@ -1,0 +1,30 @@
+TweetNaCl, version 20140427
+
+Authors: Daniel J. Bernstein, Bernard van Gastel, Wesley Janssen, Tanja Lange, Peter Schwabe, Sjaak Smetsers.
+Home:    https://tweetnacl.cr.yp.to
+Licence: public domain. The authors describe it as "a self-contained public-domain C library".
+
+Files here, unmodified, as downloaded from https://tweetnacl.cr.yp.to/20140427/ on 2026-12-26:
+
+  tweetnacl.c   SHA-256 02e65bc3013ff2168983365e55906bc783c4c7e0a60d8100f17bb303a17175c4   16637 bytes
+  tweetnacl.h   SHA-256 43f29ad721d9927b747b0100ab4160c119e7bb180c7c98a66e4bf79d31244287   20014 bytes
+
+The same bytes are in the Debian archive: source package node-tweetnacl (versions 0.14.5+dfsg-3 to 1.0.3+dfsg-4),
+files test/c/tweetnacl.c and test/c/tweetnacl.h (looked up by these SHA-256 values at sources.debian.org and
+downloaded from there as well; both copies are identical to the ones from the authors' site).
+
+How Pocket Launcher uses it
+
+  src/pocket_ed25519.h (signature checking for updates) contains the parts of tweetnacl.c that checking an Ed25519
+  signature needs: the arithmetic, SHA-512 and the point code. Nothing for signing, key making, encryption or random
+  numbers is included. The top of that file lists every change (names prefixed with pedt_, three functions made
+  static, and two lines where "x << n" of a possibly negative number became a multiplication by the same power of two).
+
+  extract.py (ours, not part of TweetNaCl) makes that part of the header from tweetnacl.c and checks that the header
+  still holds exactly that:
+
+      python3 licenses/tweetnacl/extract.py
+
+  tweetnacl.c itself is compiled only by the test (src/ed25519_test.c, the build with
+  -DPOCKET_TEST_TWEETNACL_ORIGINAL), which compares every check with the unmodified crypto_sign_open.
+  It is never compiled into the launcher.
