@@ -1,0 +1,113 @@
+#!/bin/sh
+# Pocket Launcher: a game-first menu for the Brick. It runs on top of NextUI.
+# The launcher writes the game or tool to start into /tmp/pocket_next and exits; this loop runs it and comes back.
+# If the launcher ever fails to start, the loop ends and NextUI's own menu returns.
+# A power-off or restart (the file /tmp/poweroff or /tmp/reboot) always ends the loop at once: nothing is started after it.
+PAK_DIR="$(dirname "$0")"
+cd "$PAK_DIR" || exit 1
+T="${POCKET_TMP:-/tmp}"   # /tmp on the Brick (POCKET_TMP is only ever set by the tests)
+LOG="${LOGS_PATH:-/tmp}/Pocket Launcher.txt"
+PLOG="${LOGS_PATH:-/tmp}/pocket-power.txt"
+# the log of the start before this one is kept (one generation), so what led to a restart can still be read
+# (when launch.sh starts itself again after an update was installed or taken back, the log carries on)
+if [ -z "$POCKET_UA_RESTART" ]; then [ -f "$LOG" ] && mv -f "$LOG" "${LOG%.txt}.prev.txt" 2>/dev/null; : > "$LOG"; fi
+rm -f "$T/pocket_next"
+# Play together: the launcher keeps its link to the other Brick in this folder while a game runs. Nothing here touches Wi-Fi.
+LD="${POCKET_LINK_DIR:-$T/pocket-link}"
+# powering off or restarting from inside a game with a link open: the launcher's own code closes the link first (no screen, 20 s at most)
+link_down() { if [ -f "$LD/link.txt" ]; then note "play together is open: closing the link before the power goes"; POCKET_PLAY_DOWN=1 ./pocket.elf >> "$LOG" 2>&1; fi; }
+
+yn() { if [ -f "$1" ]; then echo y; else echo n; fi; }
+flagged() { [ -f "$T/poweroff" ] || [ -f "$T/reboot" ]; }
+# one line into the launcher's log and, with the date, into the power log (which is only ever added to)
+note() { echo "launch.sh: $*" >> "$LOG"; echo "$(date '+%Y-%m-%d %H:%M:%S') launch.sh: $*" >> "$PLOG" 2>/dev/null; }
+
+# The Pocket in-game program (minarch.elf with Pocket's pause menu) is new on this Brick. Until one game has run
+# with it and come back normally, every start is a trial: if a game dies at once, or never returns (a hang, or the
+# power was cut), the stock NextUI program kept beside it is put back.
+BIN="$SYSTEM_PATH/bin"
+UD="${USERDATA_PATH:-/mnt/SDCARD/.userdata/tg5040}"
+TRIAL="$UD/pocket-minarch-trial"
+PROVEN="$UD/pocket-minarch-ok"
+# "Proven" belongs to one build of the in-game program: the file holds that build's checksum. A build installed later is
+# on trial again, and a proven build is never swapped for the stock one just because one game ended at once (a bad
+# game file does that too). If no checksum can be made, nothing ever counts as proven and every start stays a trial.
+sig() { cksum < "$BIN/minarch.elf" 2>/dev/null || md5sum < "$BIN/minarch.elf" 2>/dev/null; }
+proven() { S=$(sig); [ -n "$S" ] && [ -s "$PROVEN" ] && [ "$(cat "$PROVEN" 2>/dev/null)" = "$S" ]; }
+mark_proven() { rm -f "$TRIAL"; sig > "$PROVEN"; sync; }
+pocket_game() { [ -f "$BIN/minarch-stock.elf" ] && ! cmp -s "$BIN/minarch-stock.elf" "$BIN/minarch.elf"; }
+stock_back() { echo "$1: restoring stock minarch" >> "$LOG"; cp "$BIN/minarch-stock.elf" "$BIN/minarch.elf" && sync; rm -f "$TRIAL"; }
+if [ -f "$TRIAL" ]; then
+	if pocket_game; then stock_back "last game never came back"; else rm -f "$TRIAL"; fi
+fi
+
+# Updates (UPDATES.md). update-apply.sh installs a version the launcher downloaded, carries on an install that a power
+# cut interrupted, and looks after the trial of a new version. Status 11: the installed files changed (this file
+# perhaps among them), so launch.sh starts itself afresh. All on one line each, so that nothing more is read from this
+# file between the change and the fresh start. At most three fresh starts in a row.
+UA=./update-apply.sh
+ua_again() { POCKET_UA_RESTART=$((${POCKET_UA_RESTART:-0} + 1)); export POCKET_UA_RESTART; exec sh ./launch.sh; }
+if [ -f "$UA" ]; then sh "$UA" boot >> "$LOG" 2>&1; if [ $? = 11 ] && [ "${POCKET_UA_RESTART:-0}" -lt 3 ]; then note "update: the installed files changed, starting afresh"; ua_again; fi; fi
+
+while :; do
+	[ -f "$SYSTEM_PATH/bin/governor.sh" ] && sh "$SYSTEM_PATH/bin/governor.sh" auto
+	./pocket.elf >> "$LOG" 2>&1
+	RC=$?
+	note "launcher exited rc=$RC poweroff=$(yn "$T/poweroff") reboot=$(yn "$T/reboot") next=$(yn "$T/pocket_next")"
+	if tail -n 5 "$LOG" 2>/dev/null | grep -q "Input/output error"; then note "READ ERROR from the card: it may have been taken out while the Brick was on or asleep, or it is damaged"; fi
+	# power-off or restart asked for in the launcher: nothing more is started, whatever else is lying about
+	if flagged; then rm -f "$T/pocket_next"; break; fi
+	if [ ! -f "$T/pocket_next" ]; then
+		# The launcher ended without asking for anything. For a version on trial after an update that is a failed start:
+		# status 10 = try it once more, 11 = the previous version was put back (start afresh). Otherwise as before.
+		UR=0; [ -f "$UA" ] && { sh "$UA" failed-start >> "$LOG" 2>&1; UR=$?; }
+		if [ "$UR" = 10 ]; then note "update: the new version ended at once (rc=$RC), trying it once more"; continue; fi
+		if [ "$UR" = 11 ] && [ "${POCKET_UA_RESTART:-0}" -lt 3 ]; then note "update: the new version did not start, the previous one is back"; ua_again; fi
+		break
+	fi
+	CMD=$(cat "$T/pocket_next")
+	rm -f "$T/pocket_next"
+	[ -f "$SYSTEM_PATH/bin/governor.sh" ] && sh "$SYSTEM_PATH/bin/governor.sh" performance
+	# is this a game that uses the in-game program? (its emulator script names minarch)
+	EMU=$(echo "$CMD" | sed "s/^'\([^']*\)'.*/\1/")
+	USES=0; if pocket_game && grep -q minarch "$EMU" 2>/dev/null; then USES=1; fi
+	OK=0; if [ "$USES" = 1 ] && proven; then OK=1; fi
+	if [ "$USES" = 1 ] && [ "$OK" = 0 ]; then : > "$TRIAL"; sync; fi
+	# NextUI's own mark, as its menu sets it: the game program removes it as the first step of powering off. If it is
+	# gone when the game comes back, a power-off was begun, even if the program died before it could say so.
+	: > "$T/nextui_exec"
+	T0=$(date +%s)
+	eval "$CMD"
+	T1=$(date +%s)
+	RAN=$((T1 - T0))
+	MARK=$(yn "$T/nextui_exec")
+	if [ "$MARK" = n ] && [ ! -f "$T/reboot" ]; then : > "$T/poweroff"; fi
+	rm -f "$T/nextui_exec"
+	note "game exited after $RAN s poweroff=$(yn "$T/poweroff") reboot=$(yn "$T/reboot") nextui_exec=$MARK"
+	if flagged; then
+		# powering off or restarting: never run the game again and never go back to the launcher.
+		# A game that ran and then powered off has shown that the in-game program works, as before.
+		if [ "$USES" = 1 ] && [ -f "$TRIAL" ] && [ "$RAN" -ge 2 ]; then mark_proven; fi
+		link_down
+		break
+	fi
+	if [ "$USES" = 1 ]; then
+		if [ "$RAN" -lt 2 ] && [ "$OK" = 1 ]; then
+			note "game exited at once; this build of the in-game program is proven, so it stays"
+		elif [ "$RAN" -lt 2 ] && [ -f "$LD/result.txt" ]; then
+			# a game played together that ended at once but left its result: the in-game program ran and said why, so it stays (still on trial)
+			note "game exited at once and left a play-together result; the in-game program stays"
+			rm -f "$TRIAL"
+		elif [ "$RAN" -lt 2 ] && [ -f "$LD/session.txt" ]; then
+			# it died at once in a game played together: the stock program goes back, but the game is not started again (alone, it would not be the game that was asked for)
+			stock_back "game exited at once (play together)"
+		elif [ "$RAN" -lt 2 ]; then
+			# self-repair: the game died within 2 seconds, so put the stock program back and start the game again
+			stock_back "game exited at once"
+			eval "$CMD"
+			if flagged; then break; fi
+		elif [ -f "$TRIAL" ]; then
+			mark_proven
+		fi
+	fi
+done

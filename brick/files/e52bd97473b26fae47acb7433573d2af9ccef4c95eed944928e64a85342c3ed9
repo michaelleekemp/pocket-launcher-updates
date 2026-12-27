@@ -1,0 +1,123 @@
+#!/bin/sh
+# Starts Pocket Launcher as the Brick's menu at boot. NextUI calls this file before its own menu.
+# Safety net: if the launcher ends within 5 seconds five times in a row, this script says so on screen and ends, and the stock
+# menu appears instead (Pocket Launcher is then under Tools). Every way this file can leave without starting the launcher
+# writes its reason into the power log (.userdata/tg5040/logs/pocket-power.txt).
+# To switch this off, delete this file (.userdata/tg5040/auto.sh) or put an empty file named pocket-off.txt on the card.
+PL="$SDCARD_PATH/Tools/$PLATFORM/Pocket Launcher.pak"
+why_not() { echo "$(date '+%Y-%m-%d %H:%M:%S') auto.sh: NOT starting Pocket Launcher at boot (uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)): $*" >> "${LOGS_PATH:-/tmp}/pocket-power.txt" 2>/dev/null; }
+[ -f "$PL/launch.sh" ] || { why_not "launch.sh is missing from $PL"; exit 0; }
+[ -f "$PL/pocket.elf" ] || { why_not "pocket.elf is missing from $PL"; exit 0; }
+[ -f "$SDCARD_PATH/pocket-off.txt" ] && { why_not "the file pocket-off.txt is on the card"; exit 0; }
+
+# Boot lights, first thing: the two F lights come on teal (left) and pink (right) here, seconds before the launcher's
+# animation can take them over. NextUI switched every light off just before it called this file. The colours, already
+# dimmed to the animation's starting level, and the owner's F intensity come from a note the launcher keeps
+# (pocket-bootlights.txt); intensity 0 there, or in the saved light settings, means lights off and nothing is written.
+LEDS="${POCKET_LED_DIR:-/sys/class/led_anim}"; BN="$SDCARD_PATH/.userdata/shared/pocket-bootlights.txt"
+if [ -d "$LEDS" ]; then
+	B1=$(sed -n 's/^f1=\([0-9A-Fa-f]\{6\}\)$/\1/p' "$BN" 2>/dev/null | head -n 1); B2=$(sed -n 's/^f2=\([0-9A-Fa-f]\{6\}\)$/\1/p' "$BN" 2>/dev/null | head -n 1)
+	BB=$(sed -n 's/^bright=\([0-9]\{1,3\}\)$/\1/p' "$BN" 2>/dev/null | head -n 1)
+	[ -n "$BB" ] || BB=$(sed -n '/^\[f1\]/,/^\[f2\]/s/^brightness=\([0-9]\{1,3\}\).*/\1/p' "$SDCARD_PATH/.userdata/shared/ledsettings_brick.txt" 2>/dev/null | head -n 1)
+	if [ -n "$BB" ] && [ "$BB" -gt 0 ] 2>/dev/null; then
+		[ "$BB" -le 100 ] || BB=100
+		echo "$BB" > "$LEDS/max_scale_f1f2" 2>/dev/null
+		for z in f1 f2; do
+			[ $z = f1 ] && c="${B1:-004B13}" || c="${B2:-4B041C}"
+			echo -1 > "$LEDS/effect_cycles_$z"; echo 1000 > "$LEDS/effect_duration_$z"; echo "$c" > "$LEDS/effect_rgb_hex_$z"; echo 4 > "$LEDS/effect_$z"
+		done 2>/dev/null
+		BOOTL="on f1=${B1:-004B13} f2=${B2:-4B041C} intensity=$BB at uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
+	else BOOTL="off (F intensity ${BB:-not known})"; fi
+fi
+
+# The power log: one line for every start of the Brick and one before every power-off or restart, with the date, the
+# time since power-on, whether USB power is there and the battery. It is only ever added to (the last 200 lines are
+# kept), so a Brick that came back on after being switched off can be read from it afterwards.
+T="${POCKET_TMP:-/tmp}"   # /tmp on the Brick (POCKET_TMP, POCKET_SYS and POCKET_POWEROFFLOG are only ever set by the tests)
+PSY="${POCKET_SYS:-/sys/class/power_supply}"
+rm -rf "$T/pocket-link"   # Play together: what a link left in /tmp cannot be true after a restart. Only this folder; Wi-Fi is not touched.
+PLOG="${LOGS_PATH:-/tmp}/pocket-power.txt"
+plog() { echo "$(date '+%Y-%m-%d %H:%M:%S') auto.sh: $*" >> "$PLOG" 2>/dev/null; }
+up() { u=$(cut -d' ' -f1 /proc/uptime 2>/dev/null); echo "${u:-?}"; }
+usb() { u=$(cat "$PSY/axp2202-usb/online" 2>/dev/null); echo "${u:-?}"; }
+bat() { b=$(cat "$PSY/axp2202-battery/capacity" 2>/dev/null); echo "${b:-?}"; }
+# NextUI's "Safe poweroff" setting (1 = its power-off program tells the power chip directly; 0 = the ordinary shutdown,
+# after which a Brick has been seen to start again by itself). Logged at every power-off; never changed here.
+safe() { v=$(sed -n 's/^powerOffProtection=//p' "$SDCARD_PATH/.userdata/shared/minuisettings.txt" 2>/dev/null | head -n 1); echo "${v:-unset}"; }
+if [ -f "$PLOG" ]; then tail -n 200 "$PLOG" > "$PLOG.new" 2>/dev/null && mv -f "$PLOG.new" "$PLOG"; fi
+NOTE=n; [ -f "$SDCARD_PATH/.userdata/shared/.minui/auto_resume.txt" ] && NOTE=y
+plog "boot uptime=$(up) usb=$(usb) battery=$(bat) resume-note=$NOTE"
+plog "boot lights: ${BOOTL:-no lights on this device}"
+# what NextUI's power-off tool wrote the last time it ran (it keeps this in the Brick's own memory)
+POFF="${POCKET_POWEROFFLOG:-/root/powerofflog.txt}"
+[ -f "$POFF" ] && cp -f "$POFF" "${LOGS_PATH:-/tmp}/pocket-powerofflog.txt" 2>/dev/null
+sync
+
+# clock: use the timezone the Brick is set to (the stock menu normally does this when it starts)
+TZN=$(uci get system.@system[0].zonename 2>/dev/null)
+if [ -n "$TZN" ] && [ -f "/usr/share/zoneinfo/$TZN" ]; then ln -sf "/usr/share/zoneinfo/$TZN" /tmp/localtime; date -k >/dev/null 2>&1; fi
+
+# Airplane mode (the switch in the launcher's Menu). While it is on, the launcher keeps wifi=0 and bluetooth=0 in
+# minuisettings.txt, and NextUI's boot script reads those two lines before it calls this file, so NextUI brings no
+# radio up. This is the second lock: the same two stop scripts once more (cheap when the radios are already stopped),
+# in the background, so the launcher never waits for them. pocket-airplane.txt is the launcher's own file.
+AIR="$SDCARD_PATH/.userdata/shared/pocket-airplane.txt"
+if grep -q '^on=1' "$AIR" 2>/dev/null; then
+	(
+		# a radio set to 1 in minuisettings.txt (changed outside Pocket) is being started by NextUI right now: let that
+		# finish before stopping it. The launcher puts the line itself back to 0 when it starts.
+		LATE=""
+		if grep -q -e '^wifi=1' -e '^bluetooth=1' "$SDCARD_PATH/.userdata/shared/minuisettings.txt" 2>/dev/null; then LATE=" (minuisettings.txt had a radio on: waited 10 s first)"; sleep 10; fi
+		R=""
+		for s in wifi/wifi_init.sh bluetooth/bt_init.sh; do
+			f="$SYSTEM_PATH/etc/$s"; [ -f "$f" ] || f="/etc/$s"
+			sh "$f" stop >/dev/null 2>&1
+			R="$R ${s##*/} stop -> $?"
+		done
+		plog "airplane: on at boot, the stop scripts were run:$R$LATE"
+	) &
+fi
+
+killall -9 show2.elf >/dev/null 2>&1
+# How long a start lasted is taken from the time since power-on, not the clock: the clock can jump when the network sets it.
+upi() { u=$(cut -d. -f1 /proc/uptime 2>/dev/null); echo "${u:-0}"; }
+LLOG="${LOGS_PATH:-/tmp}/Pocket Launcher.txt"
+fails=0; tries=0
+while [ "$fails" -lt 5 ]; do
+	t0=$(upi); tries=$((tries + 1))
+	sh "$PL/launch.sh"; LRC=$?
+	# Power-off or restart: NextUI's own tool does it. Whatever happens after that, this script never ends, so the
+	# stock menu can never start once power-off was asked for; if the Brick is still running 20 seconds later, the
+	# system's plain power-off (or restart) is tried as well.
+	if [ -f "$T/poweroff" ]; then
+		plog "poweroff_next called uptime=$(up) usb=$(usb) battery=$(bat) safe_poweroff=$(safe)"; sync
+		poweroff_next
+		sleep 20
+		plog "still running 20 s after poweroff_next: calling poweroff uptime=$(up)"; sync
+		poweroff
+		while :; do sleep 60; done
+	fi
+	if [ -f "$T/reboot" ]; then
+		plog "reboot_next called uptime=$(up) usb=$(usb) battery=$(bat)"; sync
+		reboot_next
+		sleep 20
+		plog "still running 20 s after reboot_next: calling reboot uptime=$(up)"; sync
+		reboot
+		while :; do sleep 60; done
+	fi
+	t1=$(upi); RAN=$((t1 - t0))
+	if [ "$RAN" -lt 5 ]; then
+		fails=$((fails + 1))
+		# kept: the launcher's own log of this try (the next try starts a new one) and its last line
+		cp -f "$LLOG" "${LLOG%.txt}.failed-start-$fails.txt" 2>/dev/null
+		plog "start $tries of the launcher ended after $RAN s (launch.sh status $LRC), quick end $fails of 5; its log's last line: $(tail -n 1 "$LLOG" 2>/dev/null | cut -c1-160)"
+		sleep $fails   # something may not be ready this early: wait a little longer before each further try
+	else fails=0; fi
+done
+# An update on trial that never got as far as its own safety net (a broken launch.sh, say): put the previous version
+# back and start this file once more. One line, so nothing more is read from this file after it was replaced.
+if [ -z "$POCKET_UA_AUTO" ] && [ -f "$PL/update-apply.sh" ]; then sh "$PL/update-apply.sh" failed-boot >> "${LOGS_PATH:-/tmp}/Pocket Launcher.txt" 2>&1; if [ $? = 11 ]; then plog "the updated launcher failed to start five times: the previous version was put back, starting again"; POCKET_UA_AUTO=1; export POCKET_UA_AUTO; exec sh "$0"; fi; fi
+plog "the launcher ended within 5 s five times in a row: leaving the stock menu to start (logs kept as Pocket Launcher.failed-start-N.txt)"; sync
+# say so on screen for a few seconds, with NextUI's own message tool, instead of showing its menu without a word
+SHOW="$SYSTEM_PATH/bin/show2.elf"; IMG="$PL/res/big_logo.png"; [ -f "$IMG" ] || IMG="$SDCARD_PATH/.system/res/logo.png"
+if [ -z "$POCKET_NO_SHOW" ] && [ -x "$SHOW" ] && [ -f "$IMG" ]; then "$SHOW" --mode=simple --image="$IMG" --text="Pocket Launcher did not start. Open it from Tools." --timeout=6 >/dev/null 2>&1; fi
